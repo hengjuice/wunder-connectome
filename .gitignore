@@ -1,0 +1,17 @@
+﻿# Competition data (too large for GitHub; download from the competition site)
+*.parquet
+
+# macOS metadata from the archive
+._*
+.DS_Store
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Training outputs and submission archives
+*.pt
+*.ckpt
+*.zip
