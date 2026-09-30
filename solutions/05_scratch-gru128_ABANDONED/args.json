@@ -1,0 +1,15 @@
+{
+  "name": "gru128_scratch",
+  "arch": "gru",
+  "hidden": 128,
+  "layers": 2,
+  "init": null,
+  "lr": 0.001,
+  "batch": 64,
+  "chunk": 1000,
+  "hours": 2.0,
+  "eval_every": 10,
+  "val_seqs": 256,
+  "threads": 4,
+  "seed": 1
+}
