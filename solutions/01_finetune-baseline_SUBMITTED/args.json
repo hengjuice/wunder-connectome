@@ -1,0 +1,15 @@
+{
+  "name": "ft_baseline",
+  "arch": "gru",
+  "hidden": 128,
+  "layers": 2,
+  "init": "baseline",
+  "lr": 0.0003,
+  "batch": 64,
+  "chunk": 1000,
+  "hours": 2.0,
+  "eval_every": 10,
+  "val_seqs": 256,
+  "threads": 4,
+  "seed": 0
+}

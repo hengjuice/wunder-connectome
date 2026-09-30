@@ -31,6 +31,20 @@ def weighted_loss(pred, y, valid):
     return (w * (pred - y) ** 2).sum() / w.sum().clamp_min(1e-8)
 
 
+def pearson_loss(pred, y, valid):
+    """1 - weighted Pearson (the competition metric) per target on this chunk, averaged over targets."""
+    y = y.clamp(-CLIP, CLIP)
+    pred = pred.clamp(-CLIP, CLIP)
+    w = y.abs() * valid.unsqueeze(-1)
+    W = w.sum((0, 1), keepdim=True).clamp_min(1e-8)
+    ym = (w * y).sum((0, 1), keepdim=True) / W
+    pm = (w * pred).sum((0, 1), keepdim=True) / W
+    yc, pc = y - ym, pred - pm
+    cov = (w * yc * pc).sum((0, 1)) / W.squeeze()
+    var = ((w * yc ** 2).sum((0, 1)) * (w * pc ** 2).sum((0, 1))).sqrt() / W.squeeze()
+    return (1 - cov / var.clamp_min(1e-8)).mean()
+
+
 def checkpoint(model, args):
     f = model.features
     ck = {"args": vars(args), "state_dict": model.state_dict(),
@@ -52,6 +66,9 @@ def main():
     ap.add_argument("--aux-weight", type=float, default=0.0,
                     help="weight of the auxiliary loss predicting standardized future feature changes (0 = off)")
     ap.add_argument("--aux-h", type=int, default=10, help="auxiliary prediction horizon in rows")
+    ap.add_argument("--pearson-weight", type=float, default=0.0,
+                    help="weight of (1 - weighted Pearson) added to the weighted MSE (0 = MSE only)")
+    ap.add_argument("--mse-weight", type=float, default=1.0)
     ap.add_argument("--init", default=None, help="'baseline' or path to a checkpoint")
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--batch", type=int, default=64)
@@ -107,11 +124,14 @@ def main():
                 tgt = (fut / model.aux_sd).clamp(-5, 5)
                 aux_loss = ((aux_pred[:, :n] - tgt) ** 2).mean() if n > 0 else pred.sum() * 0
                 main = weighted_loss(pred, y, valid)
-                loss = main + args.aux_weight * aux_loss
+                loss = args.mse_weight * main + args.aux_weight * aux_loss
                 aux_losses.append(aux_loss.item())
             else:
                 pred, state = model(x, state)
-                main = loss = weighted_loss(pred, y, valid)
+                main = weighted_loss(pred, y, valid)
+                loss = args.mse_weight * main
+            if args.pearson_weight > 0:
+                loss = loss + args.pearson_weight * pearson_loss(pred, y, valid)
             opt.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
