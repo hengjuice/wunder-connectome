@@ -140,17 +140,32 @@ class LadderFeatures:
 
 
 class GRUModel(nn.Module):
-    def __init__(self, hidden=128, layers=2, halflives=(), ladder=False, aux_dim=0):
+    def __init__(self, hidden=128, layers=2, halflives=(), ladder=False, aux_dim=0, slow_k=0, slow_hidden=32, aux_multi=0):
         super().__init__()
         self.features = EMAFeatures(halflives)
         self.ladder = LadderFeatures() if ladder else None
         dim = self.features.dim + (self.ladder.dim if ladder else 0)
         self.gru = nn.GRU(dim, hidden, num_layers=layers, batch_first=True)
-        self.head = nn.Linear(hidden, 2)
+        # Optional slow branch: a small GRU over block means of the raw rows, updated every
+        # `slow_k` rows. Its latest completed block output is held constant for the next block.
+        self.slow_k, self.slow_hidden = slow_k, (slow_hidden if slow_k else 0)
+        if slow_k:
+            self.slow = nn.GRU(N_RAW, slow_hidden, batch_first=True)
+        self.head = nn.Linear(hidden + self.slow_hidden, 2)
         # Training-only auxiliary head: predicts standardized future feature changes.
         self.aux_head = nn.Linear(hidden, aux_dim) if aux_dim else None
         if aux_dim:
             self.register_buffer("aux_sd", torch.ones(aux_dim))
+        # Training-only multi-horizon head: standardized future i0 price-ladder changes, one block per horizon.
+        self.aux_multi_head = nn.Linear(hidden, aux_multi) if aux_multi else None
+        if aux_multi:
+            self.register_buffer("aux_multi_sd", torch.ones(aux_multi))
+
+    def fit_aux_multi_sd(self, X, horizons, n_seqs=16, seed=0):
+        idx = np.sort(np.random.default_rng(seed).choice(len(X), n_seqs, replace=False))
+        x = np.asarray(X[idx][:, :, :22], dtype=np.float32)
+        sd = [(x[:, h:] - x[:, :-h]).reshape(-1, 22).std(0) + 1e-3 for h in horizons]
+        self.aux_multi_sd.copy_(torch.from_numpy(np.concatenate(sd)))
 
     def fit_aux_sd(self, X, h, n_seqs=16, seed=0):
         idx = np.sort(np.random.default_rng(seed).choice(len(X), n_seqs, replace=False))
@@ -159,38 +174,114 @@ class GRUModel(nn.Module):
         self.aux_sd.copy_(torch.from_numpy(d.std(0) + 1e-3))
 
     def forward(self, x, state=None, aux=False):
-        h, ema, lad = state if state is not None else (None, None, None)
+        h, ema, lad, slow = state if state is not None else (None, None, None, None)
         xn = x.numpy()
         f, ema = self.features(xn, ema)
         if self.ladder is not None:
             g, lad = self.ladder(xn, lad)
             f = np.concatenate([f, g], axis=-1)
         out, h = self.gru(torch.from_numpy(f), h)
+        head_in = out
+        if self.slow_k:
+            k = self.slow_k
+            B, T, _ = x.shape
+            if T % k:
+                raise ValueError(f"sequence chunk length {T} must be a multiple of slow_k={k}")
+            hs, last = slow if slow is not None else (None, x.new_zeros(B, 1, self.slow_hidden))
+            so, hs = self.slow(x.reshape(B, T // k, k, N_RAW).mean(2), hs)
+            held = torch.cat([last, so[:, :-1]], 1).repeat_interleave(k, dim=1)
+            head_in = torch.cat([out, held], -1)
+            slow = (hs, so[:, -1:])
         if aux:
-            return (self.head(out), self.aux_head(out)), (h, ema, lad)
-        return self.head(out), (h, ema, lad)
+            outs = (self.head(head_in), self.aux_head(out) if self.aux_head is not None else None)
+            if self.aux_multi_head is not None:
+                outs += (self.aux_multi_head(out),)
+            return outs, (h, ema, lad, slow)
+        return self.head(head_in), (h, ema, lad, slow)
 
     @staticmethod
     def detach_state(state):
-        h, ema, lad = state
-        return h.detach(), ema, lad
+        h, ema, lad, slow = state
+        if slow is not None:
+            slow = (slow[0].detach(), slow[1].detach())
+        return h.detach(), ema, lad, slow
 
     def extra_state(self):
         return {"halflives": self.features.halflives, "mu": self.features.mu, "sd": self.features.sd}
 
 
 def load_compatible(model, sd):
-    """Load `sd`, allowing only the training-only aux_* parameters to be absent."""
+    """Load `sd`, allowing only the training-only aux_* and optional slow.* parameters to be absent.
+
+    A wider head (slow-branch inputs) is filled from a narrower one with zero columns,
+    so the model starts out computing exactly what the checkpoint did.
+    """
+    hw = sd.get("head.weight")
+    if hw is not None and hw.shape[1] < model.head.in_features:
+        sd = dict(sd)
+        sd["head.weight"] = torch.cat([hw, hw.new_zeros(hw.shape[0], model.head.in_features - hw.shape[1])], 1)
     missing, unexpected = model.load_state_dict(sd, strict=False)
-    bad = [k for k in missing if not k.startswith("aux_")] + list(unexpected)
+    bad = ([k for k in missing if not k.startswith(("aux_", "slow."))]
+           + [k for k in unexpected if not k.startswith("aux_")])
     if bad:
         raise RuntimeError(f"incompatible state dict: {bad}")
 
 
-def build_model(arch, hidden, layers, init=None, halflives=(), X_stats=None, ladder=False, aux_dim=0):
+class MaskNet(nn.Module):
+    """Causal GRU predicting the (valid-only) is_scored flag from the feature history (research/mask_gru.py)."""
+
+    def __init__(self, hidden=64):
+        super().__init__()
+        self.gru = nn.GRU(N_RAW, hidden, batch_first=True)
+        self.out = nn.Linear(hidden, 1)
+
+    def forward(self, x, h=None):
+        o, h = self.gru(x, h)
+        return self.out(o).squeeze(-1), h
+
+
+def widen_state_dict(sd, h_old, h_new, layers, std=0.02, seed=0):
+    """Function-preserving widening of a stacked GRU + linear head from `h_old` to `h_new` hidden units.
+
+    Old units keep their weights and ignore the new units (zero old<-new weights), so the widened
+    network computes exactly what the original did. New units get small random incoming weights so
+    they can start to learn; their outgoing weights start at zero and grow through gradients.
+    """
+    g = torch.Generator().manual_seed(seed)
+    out = dict(sd)
+
+    def gates(w_old, cols_old, cols_new, new_in_std=True):
+        # w_old: (3*h_old, cols_old) -> (3*h_new, cols_new); old<-old copied, old<-new zero, new rows random
+        w = torch.randn(3 * h_new, cols_new, generator=g) * std
+        for k in range(3):
+            w[k * h_new:k * h_new + h_old] = 0
+            w[k * h_new:k * h_new + h_old, :cols_old] = w_old[k * h_old:(k + 1) * h_old]
+        return w
+
+    def bias(b_old):
+        b = torch.zeros(3 * h_new)
+        for k in range(3):
+            b[k * h_new:k * h_new + h_old] = b_old[k * h_old:(k + 1) * h_old]
+        return b
+
+    for l in range(layers):
+        w_ih = sd[f"gru.weight_ih_l{l}"]
+        n_in = w_ih.shape[1]
+        cols_new = n_in if l == 0 else h_new
+        out[f"gru.weight_ih_l{l}"] = gates(w_ih, n_in, cols_new)
+        out[f"gru.weight_hh_l{l}"] = gates(sd[f"gru.weight_hh_l{l}"], h_old, h_new)
+        out[f"gru.bias_ih_l{l}"] = bias(sd[f"gru.bias_ih_l{l}"])
+        out[f"gru.bias_hh_l{l}"] = bias(sd[f"gru.bias_hh_l{l}"])
+    hw = sd["head.weight"]
+    out["head.weight"] = torch.cat([hw[:, :h_old], hw.new_zeros(hw.shape[0], h_new - h_old)], 1)
+    return out
+
+
+def build_model(arch, hidden, layers, init=None, halflives=(), X_stats=None, ladder=False, aux_dim=0,
+                slow_k=0, slow_hidden=32, aux_multi=0):
     if arch != "gru":
         raise ValueError(f"unknown arch {arch}")
-    model = GRUModel(hidden, layers, halflives, ladder, aux_dim)
+    model = GRUModel(hidden, layers, halflives, ladder, aux_dim, slow_k, slow_hidden, aux_multi)
     if halflives and X_stats is not None:
         model.features.fit_stats(X_stats)
     if ladder and X_stats is not None:
@@ -206,7 +297,10 @@ def build_model(arch, hidden, layers, init=None, halflives=(), X_stats=None, lad
         load_compatible(model, sd)
     elif init:
         ckpt = torch.load(init, weights_only=False)
-        load_compatible(model, ckpt["state_dict"])
+        sd = ckpt["state_dict"]
+        if ckpt["args"]["hidden"] < hidden:
+            sd = widen_state_dict(sd, ckpt["args"]["hidden"], hidden, layers)
+        load_compatible(model, sd)
         if "features" in ckpt:
             model.features = EMAFeatures(**ckpt["features"])
         if ckpt.get("ladder") and model.ladder is not None:
