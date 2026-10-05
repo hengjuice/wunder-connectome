@@ -2,7 +2,7 @@
 import sys, time, subprocess
 sys.path.insert(0, ".")
 import numpy as np, torch
-torch.set_num_threads(2)
+torch.set_num_threads(4)
 from connectome.models import build_model
 from connectome.evaluate import evaluate
 from connectome.data import load
@@ -19,7 +19,8 @@ pm = PredictionModel()
 t = time.perf_counter()
 out = [pm.predict(DataPoint(5, s, s >= 99, x[s])) for s in range(20000)]
 us = (time.perf_counter() - t) / 20000 * 1e6
-model = build_model("gru", 128, 2, init=ckpt)
+aux = 112 if torch.load(ckpt, weights_only=False)["args"].get("aux_weight", 0) > 0 else 0
+model = build_model("gru", 128, 2, init=ckpt, aux_dim=aux)
 with torch.no_grad():
     tp = model(torch.from_numpy(x[None]))[0][0].numpy()
 print(f"numpy solution vs torch max diff: {np.abs(np.stack(out[99:]) - tp[99:]).max():.2e}")
